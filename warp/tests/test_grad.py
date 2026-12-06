@@ -1024,5 +1024,63 @@ add_function_test(TestGrad, "test_gradient_slice_3d_1d", test_gradient_slice_3d_
 add_function_test(TestGrad, "test_gradient_slice_3d_2d", test_gradient_slice_3d_2d, devices=devices)
 
 
+@wp.kernel
+def while_index_max_kernel(x: wp.array[float], coefficients: wp.array[float], out: wp.array[float]):
+    tid = wp.tid()
+    best = float(-1.0e20)
+    j = int(0)
+    while j < 3:
+        c = coefficients[j]
+        j += 1
+        if c == 0.0:
+            continue
+        value = x[tid] * c
+        if value > best:
+            best = value
+    out[tid] = best
+
+
+@wp.kernel
+def while_index_product_kernel(x: wp.array[float], out: wp.array[float]):
+    p = float(1.0)
+    j = int(0)
+    while j < 3:
+        p = p * x[j]
+        j += 1
+    out[0] = p
+
+
+def test_while_loop_index_gradient(test, device):
+    """A runtime-length while loop writes array adjoints at the index used in the forward pass."""
+    x = wp.array([1.0, 2.0, 3.0, 4.0], dtype=float, requires_grad=True, device=device)
+    storage = wp.array([0.0, 0.0, 2.0, 0.0], dtype=float, requires_grad=True, device=device)
+    coefficients = storage[:3]
+    out = wp.zeros(4, dtype=float, requires_grad=True, device=device)
+
+    tape = wp.Tape()
+    with tape:
+        wp.launch(while_index_max_kernel, dim=4, inputs=[x, coefficients, out], device=device)
+    tape.backward(grads={out: wp.ones_like(out)})
+
+    # The gradient must land inside ``coefficients`` and never one element past its end.
+    assert_np_equal(coefficients.grad.numpy(), np.array([0.0, 0.0, 10.0], dtype=np.float32))
+    test.assertEqual(storage.grad.numpy()[3], 0.0)
+
+    x = wp.array([2.0, 3.0, 4.0, 0.0], dtype=float, requires_grad=True, device=device)
+    out = wp.zeros(1, dtype=float, requires_grad=True, device=device)
+    view = x[:3]
+
+    tape = wp.Tape()
+    with tape:
+        wp.launch(while_index_product_kernel, dim=1, inputs=[view, out], device=device)
+    tape.backward(grads={out: wp.ones_like(out)})
+
+    # The adjoint of ``x[j]`` must not be written past the end of the view.
+    test.assertEqual(x.grad.numpy()[3], 0.0)
+
+
+add_function_test(TestGrad, "test_while_loop_index_gradient", test_while_loop_index_gradient, devices=devices)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, failfast=False)

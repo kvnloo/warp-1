@@ -3882,7 +3882,7 @@ class Adjoint:
         adj.begin_block()
         adj.indent()
 
-    def end_while(adj):
+    def end_while(adj, carry_start=None):
         adj.dedent()
         body_block = adj.end_block()
         cond_block = adj.end_block()
@@ -3920,13 +3920,23 @@ class Adjoint:
             else:
                 reverse.append(f"{i.emit_adj()} = {{}};")
 
+        # The writes that carry mutated variables into the next iteration are replayed only after
+        # the adjoint of the body, so the adjoint statements read the values the forward pass saw
+        # in this iteration (e.g. the index used by ``array[j]`` before ``j += 1``).
+        replay = body_block.body_replay
+        carry = []
+        if carry_start is not None:
+            replay, carry = replay[:carry_start], replay[carry_start:]
+
         # replay
-        for i in body_block.body_replay:
+        for i in replay:
             reverse.append(i)
 
         # reverse
         for i in reversed(body_block.body_reverse):
             reverse.append(i)
+
+        reverse.extend(carry)
 
         reverse.append(f"goto start_{cond_block.label};")
         reverse.append(f"end_{cond_block.label}:;")
@@ -4503,10 +4513,11 @@ class Adjoint:
         for s in node.body:
             adj.eval(s)
 
+        carry_start = len(adj.blocks[-1].body_replay)
         adj.materialize_redefinitions(adj.loop_symbols[-1])
         adj.loop_symbols.pop()
 
-        adj.end_while()
+        adj.end_while(carry_start)
 
     def eval_num(adj, a):
         if isinstance(a, ast.Constant):
